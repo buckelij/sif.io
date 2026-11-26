@@ -225,3 +225,91 @@ kubectl apply -f rendered-www.yml
 kubectl rollout status deployment/sifio-www
 ```
 Wait for each rollout command to complete successfully before considering its update deployed.
+
+## Kanga Networking
+
+### Tailscale exit node
+
+tailscale up --advertise-exit-node --advertise-routes 0.0.0.0/0
+
+### Routing
+
+```
+tee /usr/local/sbin/setup-router >/dev/null <<'EOF'
+#!/bin/bash
+set -e
+# Bring up downstream interface
+ip link set up dev enxa0cec8026b25
+# Assign LAN address
+ip addr replace 192.168.2.1/24 dev enxa0cec8026b25
+# Enable forwarding
+sysctl -w net.ipv4.ip_forward=1
+# NAT
+iptables -t nat -C POSTROUTING -o wlp1s0 -j MASQUERADE 2>/dev/null || \
+iptables -t nat -A POSTROUTING -o wlp1s0 -j MASQUERADE
+# Forwarding rules
+iptables -C FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+iptables -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -C FORWARD -i enxa0cec8026b25 -o wlp1s0 -j ACCEPT 2>/dev/null || \
+iptables -A FORWARD -i enxa0cec8026b25 -o wlp1s0 -j ACCEPT
+exit 0
+EOF
+
+chmod +x /usr/local/sbin/setup-router
+
+tee /etc/systemd/system/setup-router.service >/dev/null <<'EOF'
+[Unit]
+Description=Configure downstream interface and IPv4 forwarding rules
+Wants=network-online.target tailscaled.service
+Requires=sys-subsystem-net-devices-enxa0cec8026b25.device
+After=network-online.target tailscaled.service sys-subsystem-net-devices-enxa0cec8026b25.device
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/setup-router
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now setup-router.service
+```
+
+## OOBII networking
+
+### Tailscale relay
+
+```
+sudo tailscale set --relay-server-port=40000
+```
+
+### Tailscale Console Policy
+
+```
+{
+	// Define grants that govern access for users, groups, autogroups, tags,
+	// Tailscale IP addresses, and subnet ranges.
+	"grants": [
+		{"src": ["*"], "dst": ["*"], "ip": ["*"]},
+    // Permit relay
+		{
+			"src": ["*"],
+			"dst": ["100.96.233.61"],
+			"app": {
+				"tailscale.com/cap/relay": [],
+			},
+		},
+	],
+	// Define users and devices that can use Tailscale SSH.
+	"ssh": [
+		{
+			"action": "check",
+			"src":    ["autogroup:member"],
+			"dst":    ["autogroup:self"],
+			"users":  ["autogroup:nonroot", "root"],
+		},
+	],
+}
+```
